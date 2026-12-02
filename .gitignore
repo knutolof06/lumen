@@ -1,0 +1,6 @@
+/target/
+/Lumen.exe
+*.pdb
+tus-kaydi.txt
+# Makineye özgü derleme ayarı (yerel klasör yolu içerir)
+/.cargo/
