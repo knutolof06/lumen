@@ -54,6 +54,7 @@ fn main() -> eframe::Result {
             .with_taskbar(false)
             .with_always_on_top()
             .with_visible(false)
+            .with_active(!start_hidden) // tepside başlarken odağı çalmasın
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };

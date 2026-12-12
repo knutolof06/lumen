@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HWND, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -297,12 +297,14 @@ pub fn set_noactivate(h: isize, on: bool) {
 /// Odağı çalmadan göster (gösterge yazarken kullanıcının işini bölmesin).
 pub fn show_window_noactivate(h: isize) {
     unsafe {
+        set_cloak(h, false);
         let _ = ShowWindow(hwnd(h), SW_SHOWNOACTIVATE);
     }
 }
 
 pub fn show_window(h: isize) {
     unsafe {
+        set_cloak(h, false);
         let _ = ShowWindow(hwnd(h), SW_SHOW);
         let _ = SetForegroundWindow(hwnd(h));
     }
@@ -310,7 +312,23 @@ pub fn show_window(h: isize) {
 
 pub fn hide_window(h: isize) {
     unsafe {
+        set_cloak(h, true);
         let _ = ShowWindow(hwnd(h), SW_HIDE);
+    }
+}
+
+pub fn is_window_visible(h: isize) -> bool {
+    unsafe { IsWindowVisible(hwnd(h)).as_bool() }
+}
+
+/// Pencereyi DWM düzeyinde görünmez yapar ("görünür" sayılsa bile ekrana çizilmez).
+///
+/// eframe ilk kareyi çizdikten sonra ana pencereyi koşulsuz gösterir; `with_visible(false)`
+/// bunu engellemez. Değişmez kural: Lumen pencereyi bilerek açmadıkça pencere cloak'ludur.
+pub fn set_cloak(h: isize, on: bool) {
+    let v = BOOL(on as i32);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd(h), DWMWA_CLOAK, &v as *const _ as *const c_void, size_of::<BOOL>() as u32);
     }
 }
 

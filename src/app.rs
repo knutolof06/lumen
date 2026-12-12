@@ -94,6 +94,7 @@ impl LumenApp {
         };
         if hwnd != 0 {
             sys::style_window(hwnd);
+            sys::set_cloak(hwnd, true); // show()/gösterge/kart açana kadar görünmez
         }
 
         let c = ctx.clone();
@@ -205,6 +206,11 @@ impl LumenApp {
         // Monitörün kendi menüsünden yapılmış değişiklikleri yakala.
         self.core.refresh();
         ctx.request_repaint();
+    }
+
+    /// Pencere şu an bilerek mi ekranda? (flyout, gösterge ya da Hızlı Ayarlar kartı)
+    fn has_mode(&self) -> bool {
+        self.visible || self.osd_until.is_some() || self.qs_attached.is_some()
     }
 
     fn hide(&mut self) {
@@ -875,6 +881,12 @@ impl eframe::App for LumenApp {
             sys::hide_window(self.hwnd);
         }
 
+        // Açık bir mod yokken pencere görünürse (eframe ilk kareden sonra kendisi gösterir)
+        // hemen gizle: aksi halde ekranda kimsenin kapatmadığı boş bir panel kalır.
+        if !self.has_mode() && self.hwnd != 0 && sys::is_window_visible(self.hwnd) {
+            sys::hide_window(self.hwnd);
+        }
+
         let n = self.core.externals().len() + self.core.internal().is_some() as usize;
         if let Some(t) = &mut self.tray {
             t.update(self.core.master(), n);
@@ -905,6 +917,10 @@ impl eframe::App for LumenApp {
                     self.draw_osd(ui);
                     ctx.request_repaint_after(until - now);
                 }
+            }
+            if !self.has_mode() {
+                // eframe pencereyi bu kareden sonra gösterebilir; logic() bir tur daha dönüp gizlesin.
+                ctx.request_repaint();
             }
             return;
         }
