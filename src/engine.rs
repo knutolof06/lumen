@@ -1,27 +1,38 @@
-//! Lumen çekirdeği.
+//! Lumen çekirdeği: tek bir parlaklık değeri, bütün ekranlar.
 //!
 //! * Her ekranın kendi işçi iş parçacığı vardır. Arayüz değer "postalar", işçi en son
 //!   değeri uygular: sürgü saniyede 60 kez oynasa bile DDC/CI hattına yalnızca
 //!   yetişebildiği kadar komut gider (son değer kazanır).
-//! * WMI izleyicisi Hızlı Ayarlar / Fn tuşu değişikliklerini yakalar ve "bağlı"
-//!   harici monitörlere, her birinin kendi aralığına eşleyerek yayar.
+//! * WMI izleyicisi Windows parlaklığındaki değişiklikleri yakalayıp ekranlara yayar.
 //! * Topoloji izleyicisi monitör takılıp çıkarıldığında listeyi yeniden kurar.
+//! * Tek ekran ayrıca ayarlanabilir; ortak değer yeniden değişince hepsi yine eşitlenir.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, KeyAction, KeyBinding, MonitorCfg};
+use crate::config::Config;
 use crate::ddc::PhysicalMonitor;
 use crate::monitors::{self, Kind, MonitorInfo};
 use crate::wmi_brightness::{self, InternalPanel};
+
+/// Lumen'in kendi yazdığı değerin WMI'den geri dönebileceği süre.
+const ECHO: Duration = Duration::from_millis(900);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Probing,
     Ready,
     Unsupported,
+}
+
+/// Arayüzün çizdiği ekran.
+pub struct Screen {
+    pub name: String,
+    pub rect: [i32; 4],
+    pub value: f32,
+    pub status: Status,
 }
 
 struct View {
@@ -36,8 +47,8 @@ struct Mail {
     quit: bool,
 }
 
-pub struct Slot {
-    pub info: MonitorInfo,
+struct Slot {
+    info: MonitorInfo,
     view: Mutex<View>,
     mail: Mutex<Mail>,
     cv: Condvar,
@@ -52,21 +63,21 @@ enum Job {
 }
 
 impl Slot {
-    fn new(info: MonitorInfo) -> Self {
-        Self {
+    fn new(info: MonitorInfo) -> Arc<Self> {
+        Arc::new(Self {
             info,
             view: Mutex::new(View { value: None, status: Status::Probing }),
-            mail: Mutex::new(Mail::default()),
+            mail: Mutex::default(),
             cv: Condvar::new(),
             closed: AtomicBool::new(false),
-        }
+        })
     }
 
-    pub fn value(&self) -> Option<f32> {
+    fn value(&self) -> Option<f32> {
         self.view.lock().unwrap().value
     }
 
-    pub fn status(&self) -> Status {
+    fn status(&self) -> Status {
         self.view.lock().unwrap().status
     }
 
@@ -80,13 +91,12 @@ impl Slot {
 
     /// Okunan gerçek değeri yazar; kuyrukta bekleyen hedef varsa iyimser değeri korur.
     fn set_observed(&self, v: f32) {
-        // mail → view sırasıyla iç içe: arada gelen bir post() iyimser değeri ezilmesin.
-        // post() bu iki kilidi hiç iç içe almadığı için sıra ters dönmez.
+        // mail → view iç içe: arada gelen bir post() ezilmesin. post() iki kilidi hiç
+        // iç içe almadığı için sıra ters dönmez.
         let mail = self.mail.lock().unwrap();
         if mail.target.is_none() {
             self.view.lock().unwrap().value = Some(v);
         }
-        drop(mail);
     }
 
     fn post(&self, v: f32) {
@@ -113,166 +123,141 @@ impl Slot {
     }
 
     fn wait(&self, timeout: Option<Duration>) -> Job {
-        let mut m = self.mail.lock().unwrap();
-        let ready = |m: &Mail| m.quit || m.refresh || m.target.is_some();
-        match timeout {
+        let idle = |m: &mut Mail| !(m.quit || m.refresh || m.target.is_some());
+        let guard = self.mail.lock().unwrap();
+        let mut m = match timeout {
             Some(t) => {
-                let (g, res) = self.cv.wait_timeout_while(m, t, |m| !ready(m)).unwrap();
-                m = g;
-                if res.timed_out() && !ready(&m) {
+                let (g, res) = self.cv.wait_timeout_while(guard, t, idle).unwrap();
+                if res.timed_out() {
                     return Job::Timeout;
                 }
+                g
             }
-            None => m = self.cv.wait_while(m, |m| !ready(m)).unwrap(),
-        }
+            None => self.cv.wait_while(guard, idle).unwrap(),
+        };
         if m.quit {
             return Job::Quit;
         }
-        let job = Job::Work { target: m.target.take(), refresh: m.refresh };
-        m.refresh = false;
-        job
+        Job::Work { target: m.target.take(), refresh: std::mem::take(&mut m.refresh) }
     }
 }
 
-/// Bir ekranı okuyup yazabilen arka uç (işçi iş parçacığının içinde yaratılır).
-trait Backend {
-    fn read(&mut self) -> Option<f32>;
-    fn write(&mut self, v: u8) -> bool;
-    fn min_write_gap(&self) -> Duration;
+/// Bir ekranı okuyup yazan arka uç (işçi iş parçacığının içinde yaratılır).
+enum Backend {
+    Wmi(InternalPanel),
+    Ddc { mon: PhysicalMonitor, max: u32 },
 }
 
-struct DdcBackend {
-    mon: PhysicalMonitor,
-    max: u32,
-}
+impl Backend {
+    fn open(info: &MonitorInfo) -> Option<Self> {
+        match info.kind {
+            Kind::Internal => InternalPanel::open(&info.instance_prefix).map(Self::Wmi),
+            Kind::External => PhysicalMonitor::open(info.hmonitor, info.phys_index).map(|mon| Self::Ddc { mon, max: 100 }),
+        }
+    }
 
-impl Backend for DdcBackend {
     fn read(&mut self) -> Option<f32> {
-        let (cur, max) = self.mon.read()?;
-        self.max = max;
-        Some(cur as f32 * 100.0 / max as f32)
+        match self {
+            Self::Wmi(p) => p.read().map(f32::from),
+            Self::Ddc { mon, max } => {
+                let (cur, m) = mon.read()?;
+                *max = m;
+                Some(cur as f32 * 100.0 / m as f32)
+            }
+        }
     }
+
     fn write(&mut self, v: u8) -> bool {
-        let raw = (v as u32 * self.max + 50) / 100;
-        self.mon.write(raw)
+        match self {
+            Self::Wmi(p) => p.write(v),
+            Self::Ddc { mon, max } => mon.write((v as u32 * *max + 50) / 100),
+        }
     }
+
+    /// DDC/CI hattı arka arkaya komutlarda yanıt vermeyebilir; iki yazma arası asgari ara.
     fn min_write_gap(&self) -> Duration {
-        Duration::from_millis(45)
+        match self {
+            Self::Wmi(_) => Duration::ZERO,
+            Self::Ddc { .. } => Duration::from_millis(45),
+        }
     }
 }
 
-struct WmiBackend(InternalPanel);
-
-impl Backend for WmiBackend {
-    fn read(&mut self) -> Option<f32> {
-        self.0.read().map(f32::from)
-    }
-    fn write(&mut self, v: u8) -> bool {
-        self.0.write(v)
-    }
-    fn min_write_gap(&self) -> Duration {
-        Duration::ZERO
-    }
+/// Masaüstündeki ekranların son görülen hali.
+#[derive(Default)]
+struct Desk {
+    signature: String,
+    /// Dizüstü paneli masaüstünde açıksa yeri.
+    panel: Option<[i32; 4]>,
+    slots: Vec<Arc<Slot>>,
 }
 
 pub struct Core {
-    /// Windows parlaklığı (Hızlı Ayarlar sürgüsü). Dahili panel kapak kapalıyken bile
-    /// WMI'de yaşar; bu yüzden ekran topolojisinden bağımsız, tek ve kalıcı bir yuvadır.
-    internal_slot: Arc<Slot>,
-    /// Harici monitörler (topoloji değiştikçe yeniden kurulur).
-    slots: RwLock<Vec<Arc<Slot>>>,
-    config: Mutex<Config>,
-    config_dirty: AtomicBool,
-    master: Mutex<f32>,
-    last_system_event: Mutex<Option<Instant>>,
-    last_internal_post: Mutex<Option<Instant>>,
-    last_internal_target: Mutex<Option<u8>>,
+    /// Windows parlaklığı. Dahili panel kapalıyken bile WMI'de yaşar; bu yüzden ekran
+    /// topolojisinden bağımsız, tek ve kalıcı bir yuvadır.
+    windows: Arc<Slot>,
+    desk: RwLock<Desk>,
+    level: Mutex<f32>,
+    dirty: AtomicBool,
+    /// Lumen'in WMI'ye en son yazdığı değer ve anı (yankıyı ayıklamak için).
+    last_post: Mutex<Option<(Instant, u8)>>,
     events_working: AtomicBool,
-    generation: AtomicU64,
-    /// Topoloji iş parçacığı ile "yeniden tara" düğmesi aynı anda kurmasın.
     rebuild_lock: Mutex<()>,
-    fade_token: AtomicU64,
-    /// "Jeton kontrolü + set_master" ile cancel_fade'i tek kritik bölgede tutar.
-    fade_lock: Mutex<()>,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Core {
-    pub fn start(config: Config, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
-        let master = config.virtual_master;
+    pub fn start(repaint: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         let all = monitors::enumerate();
-        let prefix = all
-            .iter()
-            .find(|m| m.kind == Kind::Internal)
-            .map(|m| m.instance_prefix.clone())
-            .unwrap_or_default();
-        let internal_slot = Arc::new(Slot::new(MonitorInfo {
-            key: "internal".into(),
-            name: "Windows parlaklığı".into(),
-            kind: Kind::Internal,
-            hmonitor: 0,
-            phys_index: 0,
-            instance_prefix: prefix,
-            left: 0,
-        }));
+        let instance_prefix =
+            all.iter().find(|m| m.kind == Kind::Internal).map(|m| m.instance_prefix.clone()).unwrap_or_default();
         let core = Arc::new(Self {
-            internal_slot,
-            slots: RwLock::new(Vec::new()),
-            config: Mutex::new(config),
-            config_dirty: AtomicBool::new(false),
-            master: Mutex::new(master),
-            last_system_event: Mutex::new(None),
-            last_internal_post: Mutex::new(None),
-            last_internal_target: Mutex::new(None),
+            windows: Slot::new(MonitorInfo {
+                key: "windows".into(),
+                name: String::new(),
+                kind: Kind::Internal,
+                hmonitor: 0,
+                phys_index: 0,
+                instance_prefix,
+                rect: [0; 4],
+            }),
+            desk: RwLock::default(),
+            level: Mutex::new(Config::load().level.clamp(0.0, 100.0)),
+            dirty: AtomicBool::new(false),
+            last_post: Mutex::new(None),
             events_working: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
             rebuild_lock: Mutex::new(()),
-            fade_token: AtomicU64::new(0),
-            fade_lock: Mutex::new(()),
             repaint: Box::new(repaint),
         });
 
-        core.spawn_worker(core.internal_slot.clone(), None);
+        core.spawn_worker(core.windows.clone(), None);
         core.rebuild(all);
 
-        // Hızlı Ayarlar / Fn tuşu izleyicisi. Olay sınıfı olmayan cihazlarda (masaüstü)
-        // hemen hata verir; WMI'yi boş yere dövmemek için bekleme süresi katlanarak uzar.
+        // Windows parlaklığı izleyicisi. Olay sınıfı olmayan cihazlarda (masaüstü) hemen hata
+        // verir; WMI'yi boş yere dövmemek için bekleme süresi katlanarak uzar.
         let c = core.clone();
-        thread::Builder::new()
-            .name("lumen-wmi-watch".into())
-            .spawn(move || {
-                let mut backoff = Duration::from_secs(3);
-                loop {
-                    let started = Instant::now();
-                    let _ = wmi_brightness::watch(|ev| c.on_system_brightness(&ev.InstanceName, ev.Brightness));
-                    if started.elapsed() > Duration::from_secs(60) {
-                        backoff = Duration::from_secs(3); // uzun süre çalıştı: geçici kopma
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(Duration::from_secs(300));
+        let _ = thread::Builder::new().name("lumen-wmi-watch".into()).spawn(move || {
+            let mut backoff = Duration::from_secs(3);
+            loop {
+                let started = Instant::now();
+                let _ = wmi_brightness::watch(|ev| c.on_windows_event(&ev.InstanceName, ev.Brightness));
+                if started.elapsed() > Duration::from_secs(60) {
+                    backoff = Duration::from_secs(3); // uzun süre çalıştı: geçici kopma
                 }
-            })
-            .ok();
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(300));
+            }
+        });
 
-        // Monitör tak/çıkar izleyicisi
+        // Monitör tak/çıkar ve diziliş izleyicisi
         let c = core.clone();
-        thread::Builder::new()
-            .name("lumen-topology".into())
-            .spawn(move || loop {
-                thread::sleep(Duration::from_secs(2));
-                let list: Vec<MonitorInfo> =
-                    monitors::enumerate().into_iter().filter(|m| m.kind == Kind::External).collect();
-                let now = monitors::signature(&list);
-                let cur = {
-                    let slots = c.slots.read().unwrap();
-                    let infos: Vec<MonitorInfo> = slots.iter().map(|s| s.info.clone()).collect();
-                    monitors::signature(&infos)
-                };
-                if now != cur {
-                    c.rebuild(list);
-                }
-            })
-            .ok();
+        let _ = thread::Builder::new().name("lumen-topology".into()).spawn(move || loop {
+            thread::sleep(Duration::from_secs(2));
+            let list = monitors::enumerate();
+            if monitors::signature(&list) != c.desk.read().unwrap().signature {
+                c.rebuild(list);
+            }
+        });
 
         core
     }
@@ -283,151 +268,88 @@ impl Core {
 
     fn rebuild(self: &Arc<Self>, infos: Vec<MonitorInfo>) {
         let _serial = self.rebuild_lock.lock().unwrap();
-        let fresh: Vec<Arc<Slot>> = infos
-            .into_iter()
-            .filter(|i| i.kind == Kind::External)
-            .map(|i| Arc::new(Slot::new(i)))
-            .collect();
-        {
-            let mut cfg = self.config.lock().unwrap();
-            for s in fresh.iter().filter(|s| s.info.kind == Kind::External) {
-                cfg.monitor_mut(&s.info.key);
-            }
-        }
-        self.config_dirty.store(true, Ordering::Relaxed);
+        let signature = monitors::signature(&infos);
+        let panel = infos.iter().find(|i| i.kind == Kind::Internal).map(|i| i.rect);
+        let slots: Vec<Arc<Slot>> = infos.into_iter().filter(|i| i.kind == Kind::External).map(Slot::new).collect();
 
-        let old = std::mem::replace(&mut *self.slots.write().unwrap(), fresh.clone());
-        for s in &old {
+        let old = std::mem::replace(&mut *self.desk.write().unwrap(), Desk { signature, panel, slots: slots.clone() });
+        for s in &old.slots {
             s.quit();
         }
-        for s in fresh {
+        for s in slots {
             // Aynı monitörün eski işçisi I2C hattını bırakmadan yenisi başlamasın.
-            let pred = old.iter().find(|o| o.info.key == s.info.key).cloned();
-            self.spawn_worker(s, pred);
+            let before = old.slots.iter().find(|o| o.info.key == s.info.key).cloned();
+            self.spawn_worker(s, before);
         }
-
-        // Yeni takılan bağlı monitörler hemen ana parlaklığa gelsin.
-        match self.internal_slot.status() {
-            Status::Ready => self.propagate(self.master()),
-            Status::Unsupported => {
-                let m = self.config.lock().unwrap().virtual_master;
-                *self.master.lock().unwrap() = m;
-                self.propagate(m);
-            }
-            Status::Probing => {} // ilk okuma bitince on_internal_observed yayar
-        }
-        self.generation.fetch_add(1, Ordering::Relaxed);
         self.repaint();
     }
 
-    fn spawn_worker(self: &Arc<Self>, slot: Arc<Slot>, predecessor: Option<Arc<Slot>>) {
+    fn spawn_worker(self: &Arc<Self>, slot: Arc<Slot>, before: Option<Arc<Slot>>) {
         let core = self.clone();
-        let name = format!("lumen-{}", slot.info.key);
-        let _ = thread::Builder::new().name(name).spawn(move || {
-            if let Some(p) = predecessor {
+        let _ = thread::Builder::new().name(format!("lumen-{}", slot.info.key)).spawn(move || {
+            if let Some(b) = before {
                 let t0 = Instant::now();
-                while !p.closed.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(2) {
+                while !b.closed.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(2) {
                     thread::sleep(Duration::from_millis(20));
                 }
             }
-            let open = || -> Option<Box<dyn Backend>> {
-                match slot.info.kind {
-                    Kind::Internal => InternalPanel::open(&slot.info.instance_prefix)
-                        .map(|p| Box::new(WmiBackend(p)) as Box<dyn Backend>),
-                    Kind::External => PhysicalMonitor::open(slot.info.hmonitor, slot.info.phys_index)
-                        .map(|mon| Box::new(DdcBackend { mon, max: 100 }) as Box<dyn Backend>),
-                }
-            };
-            let mut backend = open();
-            // İlk temas başarısızsa (monitör uyanıyor, hat meşgul) bir kez daha dene.
-            if backend.as_mut().and_then(|b| b.read()).is_none() {
-                drop(backend.take());
-                thread::sleep(Duration::from_secs(1));
-                backend = open();
-            }
-            core.worker_loop(slot.clone(), backend);
+            core.worker(&slot);
             slot.closed.store(true, Ordering::Release);
         });
     }
 
-    fn worker_loop(&self, slot: Arc<Slot>, mut backend: Option<Box<dyn Backend>>) {
-        let internal = slot.info.kind == Kind::Internal;
-        let mut ready = false;
+    fn worker(&self, slot: &Slot) {
+        let is_windows = slot.info.kind == Kind::Internal;
+        let mut backend = Backend::open(&slot.info);
+        // İlk temas başarısızsa (monitör uyanıyor, hat meşgul) bir kez daha dene.
+        if backend.as_mut().and_then(Backend::read).is_none() {
+            drop(backend.take());
+            thread::sleep(Duration::from_secs(1));
+            backend = Backend::open(&slot.info);
+        }
+        self.probe(slot, &mut backend, true);
 
-        let probe = |backend: &mut Option<Box<dyn Backend>>, ready: &mut bool| {
-            let v = backend.as_mut().and_then(|b| b.read());
-            match v {
-                Some(v) => {
-                    let first = !*ready;
-                    *ready = true;
-                    slot.set_observed(v);
-                    if internal {
-                        // Önce master, sonra Ready: araya giren bir rebuild varsayılan
-                        // (sanal) değeri monitörlere yaymasın.
-                        self.on_internal_observed(v, first);
-                        slot.set_status(Status::Ready);
-                    } else {
-                        slot.set_status(Status::Ready);
-                        // Yeni (veya Desteklenmiyor'dan dönen) bağlı monitörü ana değere getir.
-                        // Dahili panel hâlâ okunuyorsa onun ilk okuması zaten yayacak.
-                        if first && self.internal_slot.status() != Status::Probing {
-                            let c = self.monitor_cfg(&slot.info.key);
-                            if c.linked {
-                                slot.post(c.map(self.master()));
-                            }
-                        }
-                    }
-                }
-                None if !*ready => {
-                    slot.set_status(Status::Unsupported);
-                    slot.mail.lock().unwrap().target = None;
-                    if internal {
-                        // Dahili panel kontrol edilemiyorsa sanal ana sürgüye dön.
-                        let m = self.config.lock().unwrap().virtual_master;
-                        *self.master.lock().unwrap() = m;
-                        self.propagate(m);
-                    }
-                }
-                None => {}
-            }
-            self.repaint();
-        };
-
-        probe(&mut backend, &mut ready);
-        let mut last_write = Instant::now() - Duration::from_secs(1);
-
+        let mut last_write: Option<Instant> = None;
+        let mut recheck = false;
         loop {
-            // WMI olayları gelmiyorsa dahili paneli yoklayarak yine de senkron kal.
-            let poll = (internal && ready && !self.events_working.load(Ordering::Relaxed))
-                .then(|| Duration::from_millis(1500));
+            // Windows parlaklığını yoklamak iki durumda gerekir: WMI olayları hiç gelmiyorsa ve
+            // Lumen yazdıktan sonra bir kez (yankı süresinde gelen gerçek bir değişiklik kaçmasın).
+            let needed = recheck || !self.events_working.load(Ordering::Relaxed);
+            let poll =
+                (is_windows && slot.status() == Status::Ready && needed).then_some(Duration::from_millis(1500));
             match slot.wait(poll) {
-                Job::Quit => break,
+                Job::Quit => return,
                 Job::Timeout => {
-                    if let Some(v) = backend.as_mut().and_then(|b| b.read()) {
-                        let known = slot.value().unwrap_or(-1.0);
-                        if (v - known).abs() >= 1.0 && !slot.has_pending() {
-                            slot.set_observed(v);
-                            self.on_system_value(v as u8, true);
-                        }
+                    recheck = false;
+                    if let Some(v) = backend.as_mut().and_then(Backend::read)
+                        && (v - slot.value().unwrap_or(-1.0)).abs() >= 1.0
+                        && !slot.has_pending()
+                    {
+                        slot.set_observed(v);
+                        self.follow(v);
                     }
                 }
                 Job::Work { target, refresh } => {
-                    if let (Some(t), true, Some(b)) = (target, ready, backend.as_mut()) {
-                        let gap = b.min_write_gap();
-                        let since = last_write.elapsed();
-                        if since < gap {
-                            thread::sleep(gap - since);
+                    let mut failed = false;
+                    if let (Some(t), Some(b)) = (target, backend.as_mut()) {
+                        if let Some(since) = last_write.map(|t| t.elapsed()) {
+                            thread::sleep(b.min_write_gap().saturating_sub(since));
                         }
                         // Bekleme sırasında daha yeni bir değer geldiyse onu yaz.
                         let t = slot.mail.lock().unwrap().target.take().unwrap_or(t);
-                        if !b.write(t) {
-                            // Yazılamadı: arayüz iyimser değerde kalmasın, gerçeğini oku.
-                            slot.mail.lock().unwrap().refresh = true;
-                        }
-                        last_write = Instant::now();
+                        failed = !b.write(t);
+                        last_write = Some(Instant::now());
+                        recheck = !failed;
                     }
-                    if refresh {
-                        probe(&mut backend, &mut ready);
+                    if refresh || failed {
+                        if slot.status() == Status::Unsupported {
+                            // DDC/CI sonradan açılmış olabilir: yeniden bağlan.
+                            drop(backend.take());
+                            backend = Backend::open(&slot.info);
+                        }
+                        // Yazılamadıysa bu ekranın gerçek değeri gösterilsin, ama diğerleri
+                        // onun eski değerine çekilmesin.
+                        self.probe(slot, &mut backend, !failed);
                     }
                     self.repaint();
                 }
@@ -435,225 +357,142 @@ impl Core {
         }
     }
 
-    // ---------------------------------------------------------------- olaylar
-
-    fn on_internal_observed(&self, v: f32, first: bool) {
-        if first {
-            // Açılışta: bağlı monitörleri hemen Hızlı Ayarlar değerine getir.
-            *self.master.lock().unwrap() = v;
-            self.propagate(v);
-        } else if (v - self.master()).abs() >= 1.0 {
-            self.on_system_value(v as u8, true);
-        }
-    }
-
-    fn on_system_brightness(&self, instance: &str, v: u8) {
-        self.events_working.store(true, Ordering::Relaxed);
-        let int = &self.internal_slot;
-        let prefix = int.info.instance_prefix.to_ascii_lowercase();
-        if !prefix.is_empty() && !instance.to_ascii_lowercase().starts_with(&prefix) {
-            return;
-        }
-        // Lumen'in kendi yazdığı değerlerin yankısı: sürgü sürüklenirken WMI ara değerleri
-        // gecikmeli bildirir. Bunları yaymak monitörleri bir an geriye sektirir; master ve
-        // monitörler zaten set_master'da güncellendi, burada yalnız son hedefi kabul et.
-        let echo_window = self
-            .last_internal_post
-            .lock()
-            .unwrap()
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(900));
-        if echo_window {
-            if *self.last_internal_target.lock().unwrap() == Some(v) {
-                int.set_observed(v as f32);
+    /// Ekranı okur, durumunu günceller; ilk kez hazır olan ekranı ortak değere getirir.
+    /// `lead`: okunan Windows değeri farklıysa ortak değer olsun mu?
+    fn probe(&self, slot: &Slot, backend: &mut Option<Backend>, lead: bool) {
+        let is_windows = slot.info.kind == Kind::Internal;
+        let before = slot.status();
+        let first = before != Status::Ready;
+        match backend.as_mut().and_then(Backend::read) {
+            Some(v) => {
+                slot.set_observed(v);
+                if is_windows {
+                    // Önce değer, sonra Ready: araya giren bir ekran varsayılanı almasın.
+                    if first || (lead && (v - self.level()).abs() >= 1.0 && !slot.has_pending()) {
+                        self.follow(v);
+                    }
+                    slot.set_status(Status::Ready);
+                } else {
+                    slot.set_status(Status::Ready);
+                    // Windows hâlâ okunuyorsa onun ilk okuması zaten yayacak.
+                    if first && self.windows.status() != Status::Probing {
+                        slot.post(self.level());
+                    }
+                }
             }
-            return;
+            None if first => {
+                slot.set_status(Status::Unsupported);
+                slot.mail.lock().unwrap().target = None;
+                if is_windows && before == Status::Probing {
+                    // Windows parlaklığı yok (masaüstü bilgisayar): kayıtlı değer geçerli.
+                    self.propagate(self.level());
+                }
+            }
+            None => {}
         }
-        int.set_observed(v as f32);
-        self.on_system_value(v, false);
+        self.repaint();
     }
 
-    fn on_system_value(&self, v: u8, _polled: bool) {
-        let v = v.min(100) as f32;
-        *self.last_system_event.lock().unwrap() = Some(Instant::now());
-        *self.master.lock().unwrap() = v;
+    // ------------------------------------------------------------ Windows'tan gelen
+
+    fn on_windows_event(&self, instance: &str, v: u8) {
+        self.events_working.store(true, Ordering::Relaxed);
+        let prefix = self.windows.info.instance_prefix.to_ascii_lowercase();
+        if !instance.to_ascii_lowercase().starts_with(&prefix) {
+            return;
+        }
+        // Sürgü sürüklenirken WMI, Lumen'in yazdığı ara değerleri gecikmeli bildirir. Bunları
+        // yaymak ekranları bir an geriye sektirir; set_level zaten herkesi güncelledi.
+        let echo = self.last_post.lock().unwrap().filter(|(t, _)| t.elapsed() < ECHO).map(|(_, v)| v);
+        if echo.is_none_or(|sent| sent == v) {
+            self.windows.set_observed(v as f32);
+        }
+        if echo.is_none() {
+            self.follow(v as f32);
+        }
+    }
+
+    /// Windows'taki değeri ortak değer yapar ve ekranlara yayar.
+    fn follow(&self, v: f32) {
+        let v = v.clamp(0.0, 100.0);
+        *self.level.lock().unwrap() = v;
         self.propagate(v);
         self.repaint();
     }
 
-    fn propagate(&self, master: f32) {
-        let cfg = self.config.lock().unwrap();
-        for s in self.slots.read().unwrap().iter() {
-            if s.info.kind == Kind::External {
-                let c = cfg.monitor(&s.info.key);
-                if c.linked {
-                    s.post(c.map(master));
-                }
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- arayüz API
-
-    /// Hızlı Ayarlar'ın yönettiği Windows parlaklığı (WMI erişilebilirse).
-    pub fn internal(&self) -> Option<Arc<Slot>> {
-        (self.internal_slot.status() != Status::Unsupported).then(|| self.internal_slot.clone())
-    }
-
-    pub fn externals(&self) -> Vec<Arc<Slot>> {
-        self.slots.read().unwrap().clone()
-    }
-
-    pub fn master(&self) -> f32 {
-        *self.master.lock().unwrap()
-    }
-
-    pub fn last_system_event(&self) -> Option<Instant> {
-        *self.last_system_event.lock().unwrap()
-    }
-
-    /// Ana parlaklığı (Hızlı Ayarlar değerini) değiştirir; bağlı monitörler takip eder.
-    pub fn set_master(&self, v: f32) {
-        let v = v.clamp(0.0, 100.0);
-        *self.master.lock().unwrap() = v;
-        if let Some(int) = self.internal() {
-            *self.last_internal_post.lock().unwrap() = Some(Instant::now());
-            *self.last_internal_target.lock().unwrap() = Some(v.round() as u8);
-            int.post(v);
-        } else {
-            self.config.lock().unwrap().virtual_master = v;
-            self.config_dirty.store(true, Ordering::Relaxed);
-        }
-        self.propagate(v);
-    }
-
-    /// Tek bir harici monitörü elle ayarlar.
-    pub fn set_monitor(&self, key: &str, v: f32) {
-        if let Some(s) = self.slots.read().unwrap().iter().find(|s| s.info.key == key) {
+    fn propagate(&self, v: f32) {
+        for s in &self.desk.read().unwrap().slots {
             s.post(v);
         }
     }
 
-    pub fn monitor_cfg(&self, key: &str) -> MonitorCfg {
-        self.config.lock().unwrap().monitor(key)
+    // ------------------------------------------------------------ arayüz API
+
+    pub fn level(&self) -> f32 {
+        *self.level.lock().unwrap()
     }
 
-    pub fn set_linked(&self, key: &str, linked: bool) {
-        let cfg = {
-            let mut c = self.config.lock().unwrap();
-            c.monitor_mut(key).linked = linked;
-            c.monitor(key)
-        };
-        self.config_dirty.store(true, Ordering::Relaxed);
-        if linked {
-            self.set_monitor(key, cfg.map(self.master()));
-        }
+    /// Ortak parlaklığı değiştirir: Windows ve bütün ekranlar birlikte.
+    pub fn set_level(&self, v: f32) {
+        let v = v.round().clamp(0.0, 100.0);
+        *self.level.lock().unwrap() = v;
+        self.dirty.store(true, Ordering::Relaxed);
+        *self.last_post.lock().unwrap() = Some((Instant::now(), v as u8));
+        self.windows.post(v);
+        self.propagate(v);
     }
 
-    pub fn set_range(&self, key: &str, lo: f32, hi: f32) {
-        let cfg = {
-            let mut c = self.config.lock().unwrap();
-            let m = c.monitor_mut(key);
-            m.lo = lo.clamp(0.0, 100.0);
-            m.hi = hi.clamp(0.0, 100.0);
-            m.clone()
-        };
-        self.config_dirty.store(true, Ordering::Relaxed);
-        if cfg.linked {
-            self.set_monitor(key, cfg.map(self.master()));
-        }
-    }
-
-    /// Sahne: ana parlaklığı yumuşakça hedefe kaydırır; serbest monitörleri de hedefe getirir.
-    pub fn fade_to(self: &Arc<Self>, target: f32) {
-        let token = self.fade_token.fetch_add(1, Ordering::SeqCst) + 1;
-        let core = self.clone();
-        thread::spawn(move || {
-            let from = core.master();
-            const STEPS: u32 = 18;
-            for i in 1..=STEPS {
-                {
-                    // Kontrol + yazma tek parça: kullanıcı araya girerse eski adım onun
-                    // değerinin üstüne düşmez.
-                    let _g = core.fade_lock.lock().unwrap();
-                    if core.fade_token.load(Ordering::SeqCst) != token {
-                        return;
-                    }
-                    let t = i as f32 / STEPS as f32;
-                    let e = 1.0 - (1.0 - t).powi(3);
-                    core.set_master(from + (target - from) * e);
-                }
-                core.repaint();
-                thread::sleep(Duration::from_millis(16));
-            }
-            let _g = core.fade_lock.lock().unwrap();
-            if core.fade_token.load(Ordering::SeqCst) != token {
-                return;
-            }
-            let cfg = core.config.lock().unwrap().clone();
-            for s in core.externals() {
-                if !cfg.monitor(&s.info.key).linked {
-                    s.post(target);
-                }
-            }
-            core.repaint();
-        });
-    }
-
-    /// Parlaklık tuşu: ana parlaklığı bir adım oynatır.
-    pub fn nudge(&self, action: KeyAction) {
-        let step = self.config.lock().unwrap().key_step.clamp(1.0, 50.0);
-        let delta = if action == KeyAction::Up { step } else { -step };
-        self.cancel_fade();
-        self.set_master((self.master() + delta).clamp(0.0, 100.0).round());
+    pub fn nudge(&self, delta: f32) {
+        self.set_level(self.level() + delta);
         self.repaint();
     }
 
-    pub fn binding(&self, a: KeyAction) -> Option<KeyBinding> {
-        self.config.lock().unwrap().binding(a).cloned()
+    /// Yalnız `rect` konumundaki ekranı ayarlar (klon modunda aynı yerdeki hepsini).
+    pub fn set_screen(&self, rect: [i32; 4], v: f32) {
+        let (is_panel, slots) = {
+            let d = self.desk.read().unwrap();
+            (d.panel == Some(rect), d.slots.clone())
+        };
+        if is_panel {
+            self.set_level(v); // dizüstü paneli = Windows parlaklığı
+            return;
+        }
+        for s in slots.iter().filter(|s| s.info.rect == rect) {
+            s.post(v);
+        }
     }
 
-    pub fn set_binding(&self, a: KeyAction, b: Option<KeyBinding>) {
-        *self.config.lock().unwrap().binding_mut(a) = b;
-        self.config_dirty.store(true, Ordering::Relaxed);
+    /// Masaüstündeki ekranlar; aynı görüntüyü paylaşanlar (klon) tek ekran sayılır.
+    pub fn screens(&self) -> Vec<Screen> {
+        let d = self.desk.read().unwrap();
+        let mut out: Vec<Screen> = Vec::new();
+        if let Some(rect) = d.panel {
+            out.push(Screen { name: "Dizüstü".into(), rect, value: self.level(), status: self.windows.status() });
+        }
+        for s in &d.slots {
+            if out.iter().all(|o| o.rect != s.info.rect) {
+                out.push(Screen {
+                    name: s.info.name.clone(),
+                    rect: s.info.rect,
+                    value: s.value().unwrap_or(0.0),
+                    status: s.status(),
+                });
+            }
+        }
+        out
     }
 
-    pub fn key_step(&self) -> f32 {
-        self.config.lock().unwrap().key_step
-    }
-
-    pub fn osd_enabled(&self) -> bool {
-        self.config.lock().unwrap().osd
-    }
-
-    pub fn cancel_fade(&self) {
-        let _g = self.fade_lock.lock().unwrap();
-        self.fade_token.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Tüm ekranları yeniden okur (monitörün kendi menüsünden yapılan değişiklikler için).
+    /// Bütün ekranları yeniden okur (monitörün kendi menüsünden yapılan değişiklikler için).
     pub fn refresh(&self) {
-        self.internal_slot.request_refresh();
-        for s in self.slots.read().unwrap().iter() {
+        self.windows.request_refresh();
+        for s in &self.desk.read().unwrap().slots {
             s.request_refresh();
         }
     }
 
-    pub fn rescan(self: &Arc<Self>) {
-        self.rebuild(monitors::enumerate());
-    }
-
-    pub fn pinned(&self) -> bool {
-        self.config.lock().unwrap().pinned
-    }
-
-    pub fn set_pinned(&self, p: bool) {
-        self.config.lock().unwrap().pinned = p;
-        self.config_dirty.store(true, Ordering::Relaxed);
-    }
-
     pub fn save_if_dirty(&self) {
-        if self.config_dirty.swap(false, Ordering::Relaxed) {
-            self.config.lock().unwrap().save();
+        if self.dirty.swap(false, Ordering::Relaxed) {
+            Config { level: self.level() }.save();
         }
     }
 }

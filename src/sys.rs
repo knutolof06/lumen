@@ -188,45 +188,41 @@ pub fn cursor_pos() -> (i32, i32) {
     (p.x, p.y)
 }
 
-/// Flyout'u, `anchor` noktasının bulunduğu ekranın çalışma alanının sağ alt köşesine
-/// (Hızlı Ayarlar'ın açıldığı yere) yerleştirir. Ölçüler mantıksal pikseldir.
-pub fn place_flyout(h: isize, w_logical: f32, h_logical: f32, anchor: (i32, i32)) {
-    unsafe {
-        let mon = MonitorFromPoint(POINT { x: anchor.0, y: anchor.1 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            return;
-        }
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let s = dx as f32 / 96.0;
-        let w = (w_logical * s).round() as i32;
-        let hh = (h_logical * s).round() as i32;
-        let margin = (12.0 * s).round() as i32;
-        let work = mi.rcWork;
-        let x = work.right - w - margin;
-        let y = (work.bottom - hh - margin).max(work.top + margin);
-        let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), x, y, w, hh, SWP_NOOWNERZORDER);
-    }
+/// Pencerenin ekrandaki yeri.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Spot {
+    /// Noktanın bulunduğu ekranın sağ alt köşesi (Hızlı Ayarlar'ın açıldığı yer).
+    Corner((i32, i32)),
+    /// İmlecin bulunduğu ekranın alt ortası (Windows göstergelerinin yeri).
+    BottomCenter,
+    /// Hızlı Ayarlar kartının solu, alt kenarları hizalı.
+    Beside(QuickSettings),
 }
 
-/// Parlaklık göstergesi: imlecin bulunduğu ekranın alt ortası, görev çubuğunun üstü.
-pub fn place_osd(h: isize, w_logical: f32, h_logical: f32) {
+/// Pencereyi yerleştirir ve boyutlandırır; odağı değiştirmez. Ölçüler mantıksal pikseldir.
+pub fn place(h: isize, spot: Spot, size: [f32; 2]) {
+    let point = match spot {
+        Spot::Corner(p) => p,
+        _ => cursor_pos(),
+    };
     unsafe {
-        let (cx, cy) = cursor_pos();
-        let mon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTOPRIMARY);
+        let mon = MonitorFromPoint(POINT { x: point.0, y: point.1 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
             return;
         }
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let s = dx as f32 / 96.0;
-        let w = (w_logical * s).round() as i32;
-        let hh = (h_logical * s).round() as i32;
+        let scale = if let Spot::Beside(qs) = spot { qs.scale } else { dx as f32 / 96.0 };
+        let px = |v: f32| (v * scale).round() as i32;
+        let (w, hh) = (px(size[0]), px(size[1]));
         let work = mi.rcWork;
-        let x = work.left + (work.right - work.left - w) / 2;
-        let y = work.bottom - hh - (48.0 * s).round() as i32;
+        let (x, y) = match spot {
+            Spot::Corner(_) => (work.right - w - px(12.0), work.bottom - hh - px(12.0)),
+            Spot::BottomCenter => ((work.left + work.right - w) / 2, work.bottom - hh - px(48.0)),
+            // Hızlı Ayarlar kartı kendi penceresinin 12,5 mantıksal piksel içindedir.
+            Spot::Beside(qs) => (qs.left + px(12.5) - px(12.0) - w, qs.bottom - px(12.5) - hh),
+        };
         let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), x, y, w, hh, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
@@ -239,8 +235,6 @@ pub fn place_osd(h: isize, w_logical: f32, h_logical: f32) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuickSettings {
     pub left: i32,
-    pub top: i32,
-    pub right: i32,
     pub bottom: i32,
     pub scale: f32,
 }
@@ -264,49 +258,30 @@ pub fn quick_settings() -> Option<QuickSettings> {
         }
         let dpi = GetDpiForWindow(h);
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        Some(QuickSettings { left: r.left, top: r.top, right: r.right, bottom: r.bottom, scale })
+        Some(QuickSettings { left: r.left, bottom: r.bottom, scale })
     }
 }
 
-/// Lumen kartını Hızlı Ayarlar kartının soluna, alt kenarları hizalı yerleştirir.
-pub fn place_beside_quick_settings(h: isize, qs: &QuickSettings, w_logical: f32, h_logical: f32) {
-    let s = qs.scale;
-    let inset = (12.5 * s).round() as i32; // Hızlı Ayarlar kartının pencere içindeki payı
-    let gap = (12.0 * s).round() as i32;
-    let w = (w_logical * s).round() as i32;
-    let hh = (h_logical * s).round() as i32;
-    let right = qs.left + inset - gap;
-    let bottom = qs.bottom - inset;
+/// `on` değilse pencere tıklanınca odağı çalmaz: gösterge yazı yazmayı bölmesin, Hızlı
+/// Ayarlar da odağı kaybedip kapanmasın.
+pub fn set_activatable(h: isize, on: bool) {
     unsafe {
-        let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), right - w, bottom - hh, w, hh, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    }
-}
-
-/// Gösterge modunda pencereye tıklamak odağı çalmasın; flyout modunda normal davransın.
-pub fn set_noactivate(h: isize, on: bool) {
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE);
+        let old = GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE);
         let flag = WS_EX_NOACTIVATE.0 as isize;
-        let new = if on { ex | flag } else { ex & !flag };
-        if new != ex {
+        let new = if on { old & !flag } else { old | flag };
+        if new != old {
             SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, new);
         }
     }
 }
 
-/// Odağı çalmadan göster (gösterge yazarken kullanıcının işini bölmesin).
-pub fn show_window_noactivate(h: isize) {
+pub fn show_window(h: isize, activate: bool) {
     unsafe {
         set_cloak(h, false);
-        let _ = ShowWindow(hwnd(h), SW_SHOWNOACTIVATE);
-    }
-}
-
-pub fn show_window(h: isize) {
-    unsafe {
-        set_cloak(h, false);
-        let _ = ShowWindow(hwnd(h), SW_SHOW);
-        let _ = SetForegroundWindow(hwnd(h));
+        let _ = ShowWindow(hwnd(h), if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        if activate {
+            let _ = SetForegroundWindow(hwnd(h));
+        }
     }
 }
 
@@ -349,7 +324,7 @@ pub fn style_window(h: isize) {
             &dark as *const _ as *const c_void,
             size_of::<BOOL>() as u32,
         );
-        let border: u32 = 0x00_3A_3A_3A; // COLORREF 0x00BBGGRR
+        let border: u32 = 0x00_36_39_3D; // COLORREF 0x00BBGGRR
         let _ = DwmSetWindowAttribute(
             hwnd(h),
             DWMWA_BORDER_COLOR,

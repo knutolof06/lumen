@@ -1,7 +1,7 @@
 //! Lumen — Windows Hızlı Ayarlar parlaklık sürgüsünü tüm ekranlara yayan parlaklık kontrolcüsü.
 //!
 //! Kullanım:
-//!   lumen.exe            flyout'u açarak başlar
+//!   lumen.exe            paneli açarak başlar
 //!   lumen.exe --tray     yalnızca tepside başlar (Windows açılışı için)
 //!   lumen.exe --probe    ekranları ve DDC/CI / WMI desteğini konsola yazar
 
@@ -10,7 +10,6 @@
 mod app;
 mod config;
 mod ddc;
-mod diag;
 mod engine;
 mod keys;
 mod monitors;
@@ -27,10 +26,6 @@ use eframe::egui;
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    if args.iter().any(|a| a == "--tus-kaydi") {
-        diag::run();
-        return Ok(());
-    }
     if args.iter().any(|a| a == "--probe") {
         sys::attach_parent_console();
         probe();
@@ -48,7 +43,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Lumen")
-            .with_inner_size([app::W, 640.0])
+            .with_inner_size([app::W, app::H])
             .with_decorations(false)
             .with_resizable(false)
             .with_taskbar(false)
@@ -83,12 +78,6 @@ fn probe() {
             None => "WMI  yok: Hızlı Ayarlar sürgüsü bu cihazda bulunmuyor".into(),
         };
         println!("[{:6}] {:<22} {s}", "windows", "Windows parlaklığı");
-        let panel = match monitors::internal_panel_available() {
-            Some(true) => "bağlı ama masaüstünde kullanılmıyor (Ekran ayarlarında kapatılmış)",
-            Some(false) => "hedef yok (büyük olasılıkla kapak kapalı)",
-            None => "bilinmiyor",
-        };
-        println!("         dahili panel: {panel}");
     }
     for m in list {
         let (kind, reading) = match m.kind {

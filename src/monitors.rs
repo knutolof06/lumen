@@ -24,7 +24,7 @@ pub enum Kind {
 
 #[derive(Clone, Debug)]
 pub struct MonitorInfo {
-    /// Ayarlarda kullanılan kalıcı anahtar (ör. `AOC2702#5&1a2b3c4d&0&UID256`).
+    /// Fiziksel monitörün kalıcı kimliği (ör. `AOC2702#5&1a2b3c4d&0&UID256`).
     pub key: String,
     pub name: String,
     pub kind: Kind,
@@ -33,8 +33,8 @@ pub struct MonitorInfo {
     pub phys_index: usize,
     /// WMI InstanceName öneki (ör. `DISPLAY\BOE0B9F\5&1a2b3c4d&0&UID257`).
     pub instance_prefix: String,
-    /// Masaüstündeki sol kenar: kartları fiziksel diziliş sırasıyla göstermek için.
-    pub left: i32,
+    /// Masaüstündeki yeri [sol, üst, sağ, alt]: panel ekranları gerçek dizilişiyle çizer.
+    pub rect: [i32; 4],
 }
 
 fn wide_to_string(w: &[u16]) -> String {
@@ -45,7 +45,7 @@ fn wide_to_string(w: &[u16]) -> String {
 struct GdiMonitor {
     device: String,
     hmonitor: isize,
-    left: i32,
+    rect: [i32; 4],
 }
 
 unsafe extern "system" fn enum_cb(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
@@ -54,10 +54,11 @@ unsafe extern "system" fn enum_cb(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARA
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         if GetMonitorInfoW(h, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            let r = mi.monitorInfo.rcMonitor;
             list.push(GdiMonitor {
                 device: wide_to_string(&mi.szDevice),
                 hmonitor: h.0 as isize,
-                left: mi.monitorInfo.rcMonitor.left,
+                rect: [r.left, r.top, r.right, r.bottom],
             });
         }
     }
@@ -210,47 +211,18 @@ pub fn enumerate() -> Vec<MonitorInfo> {
             hmonitor: gm.hmonitor,
             phys_index,
             instance_prefix: format!(r"DISPLAY\{model}\{inst}"),
-            left: gm.left,
+            rect: gm.rect,
         });
     }
 
-    out.sort_by_key(|m| (m.kind != Kind::Internal, m.left));
+    out.sort_by_key(|m| (m.kind != Kind::Internal, m.rect[0]));
     out
-}
-
-/// Dahili panelin durumu (aktif masaüstünde olmasa da): `Some(true)` = bağlı ama kullanılmıyor
-/// (ekran ayarlarında kapatılmış), `Some(false)` = hedef yok (çoğunlukla kapak kapalı).
-pub fn internal_panel_available() -> Option<bool> {
-    unsafe {
-        let mut np = 0u32;
-        let mut nm = 0u32;
-        if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
-            return None;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-        if QueryDisplayConfig(QDC_ALL_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None)
-            != ERROR_SUCCESS
-        {
-            return None;
-        }
-        let mut seen = false;
-        for p in &paths[..np as usize] {
-            if is_internal(p.targetInfo.outputTechnology) {
-                seen = true;
-                if p.targetInfo.targetAvailable.as_bool() {
-                    return Some(true);
-                }
-            }
-        }
-        seen.then_some(false)
-    }
 }
 
 /// Topolojinin değişip değişmediğini anlamak için kısa bir imza.
 pub fn signature(list: &[MonitorInfo]) -> String {
     list.iter()
-        .map(|m| format!("{}@{}:{}", m.key, m.hmonitor, m.phys_index))
+        .map(|m| format!("{}@{}:{}{:?}", m.key, m.hmonitor, m.phys_index, m.rect))
         .collect::<Vec<_>>()
         .join("|")
 }
