@@ -16,7 +16,7 @@ use crate::sys::{self, QuickSettings, Spot};
 use crate::theme::{self, DESK, ROOM, TEXT, TEXT_DIM, TRACK};
 use crate::tray::{Tray, TrayMsg};
 use crate::widgets as w;
-use crate::keys;
+use crate::{keys, link, widget};
 
 /// Genişlik Hızlı Ayarlar kartıyla aynıdır.
 pub const W: f32 = 359.0;
@@ -95,6 +95,8 @@ impl LumenApp {
             move || ctx.request_repaint()
         };
         let core = Core::start(wake.clone());
+        link::serve(core.clone());
+        std::thread::spawn(widget::setup::keep_current);
 
         let autostart = sys::autostart_enabled();
         let (tx, tray_rx) = channel();
@@ -352,7 +354,7 @@ impl LumenApp {
         p.rect(r, 4.0, theme::light(v), Stroke::new(1.0 + 0.5 * hover, TRACK.lerp_to_gamma(self.accent, hover)), StrokeKind::Outside);
 
         let ink = theme::ink_on_light(v);
-        let name = short_name(&s.name);
+        let name = s.short_name();
         let big = (r.height() * 0.36).clamp(10.0, 22.0);
         let (value, note) = match s.status {
             Status::Ready => (format!("{v:.0}"), name),
@@ -385,11 +387,6 @@ impl LumenApp {
     }
 }
 
-/// "ASUS XG27UCDMG" → "XG27UCDMG": küçük ekran çizimine model adı sığsın.
-fn short_name(name: &str) -> &str {
-    name.rsplit(' ').next().filter(|m| m.len() > 3).unwrap_or(name)
-}
-
 impl eframe::App for LumenApp {
     /// Pencere gizliyken de çalışır.
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -408,6 +405,9 @@ impl eframe::App for LumenApp {
                     }
                 }
                 TrayMsg::Autostart => self.toggle_autostart(),
+                TrayMsg::Widget => {
+                    std::thread::spawn(widget::setup::toggle);
+                }
                 TrayMsg::Quit => {
                     self.core.save_if_dirty();
                     self.tray = None; // tepsi ikonunu temizle

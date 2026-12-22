@@ -12,6 +12,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::Config;
 use crate::ddc::PhysicalMonitor;
 use crate::monitors::{self, Kind, MonitorInfo};
@@ -20,19 +22,27 @@ use crate::wmi_brightness::{self, InternalPanel};
 /// Lumen'in kendi yazdığı değerin WMI'den geri dönebileceği süre.
 const ECHO: Duration = Duration::from_millis(900);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Probing,
     Ready,
     Unsupported,
 }
 
-/// Arayüzün çizdiği ekran.
+/// Arayüzün (ve widget'ın) çizdiği ekran.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Screen {
     pub name: String,
     pub rect: [i32; 4],
     pub value: f32,
     pub status: Status,
+}
+
+impl Screen {
+    /// "ASUS XG27UCDMG" → "XG27UCDMG": küçük çizimlere model adı sığsın.
+    pub fn short_name(&self) -> &str {
+        self.name.rsplit(' ').next().filter(|m| m.len() > 3).unwrap_or(&self.name)
+    }
 }
 
 struct View {

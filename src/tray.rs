@@ -1,4 +1,4 @@
-//! Sistem tepsisi: sol tık paneli açar/kapatır, sağ tık menüsünde iki seçenek vardır.
+//! Sistem tepsisi: sol tık paneli açar/kapatır, sağ tık menüsünde birkaç seçenek vardır.
 //! İkon canlıdır: parlaklık arttıkça güneşin daha çok ışını yanar.
 
 use std::sync::mpsc::Sender;
@@ -11,6 +11,7 @@ use crate::theme;
 pub enum TrayMsg {
     Toggle((i32, i32)),
     Autostart,
+    Widget,
     Quit,
 }
 
@@ -28,11 +29,13 @@ fn make_icon(level: f32) -> Option<Icon> {
 impl Tray {
     pub fn new(tx: Sender<TrayMsg>, wake: impl Fn() + Send + Sync + Clone + 'static, autostart_on: bool) -> Option<Self> {
         let autostart = CheckMenuItem::with_id("autostart", "Windows ile başlat", true, autostart_on, None);
+        let widget = MenuItem::with_id("widget", "Windows widget'ı ekle / kaldır…", true, None);
         let quit = MenuItem::with_id("quit", "Çıkış", true, None);
 
         let menu = Menu::new();
         let _ = menu.append_items(&[
             &autostart,
+            &widget,
             &PredefinedMenuItem::separator(),
             &quit,
         ]);
@@ -64,6 +67,7 @@ impl Tray {
             let id = e.id().0.as_str();
             let msg = match id {
                 "autostart" => Some(TrayMsg::Autostart),
+                "widget" => Some(TrayMsg::Widget),
                 "quit" => Some(TrayMsg::Quit),
                 _ => None,
             };

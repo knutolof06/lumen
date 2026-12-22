@@ -27,9 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW,
     WS_EX_NOACTIVATE, HWND_TOPMOST, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetForegroundWindow,
-    FindWindowW, GetWindowRect, IsWindowVisible, SetWindowPos, ShowWindow,
+    FindWindowW, GetWindowRect, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+    MB_YESNO, MessageBoxW, IsWindowVisible, SetWindowPos, ShowWindow,
 };
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 const MUTEX_NAME: PCWSTR = w!("Local\\Lumen.Brightness.Instance");
 const SHOW_EVENT: PCWSTR = w!("Local\\Lumen.Brightness.Show");
@@ -332,6 +333,18 @@ pub fn style_window(h: isize) {
             4,
         );
     }
+}
+
+/// Tepsi menüsünün sonuç iletisi.
+pub fn message(text: &str, ok: bool) {
+    let icon = if ok { MB_ICONINFORMATION } else { MB_ICONWARNING };
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), w!("Lumen"), MB_OK | MB_SETFOREGROUND | icon);
+    }
+}
+
+pub fn confirm(text: &str) -> bool {
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Lumen"), MB_YESNO | MB_SETFOREGROUND | MB_ICONQUESTION) == IDYES }
 }
 
 /// `--probe` için: konsoldan başlatıldıysa çıktıyı o konsola bağla.

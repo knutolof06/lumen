@@ -4,6 +4,7 @@
 //!   lumen.exe            paneli açarak başlar
 //!   lumen.exe --tray     yalnızca tepside başlar (Windows açılışı için)
 //!   lumen.exe --probe    ekranları ve DDC/CI / WMI desteğini konsola yazar
+//!   lumen.exe --widget-ekle | --widget-kaldir    Windows widget'ını kurar / kaldırır
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,10 +13,12 @@ mod config;
 mod ddc;
 mod engine;
 mod keys;
+mod link;
 mod monitors;
 mod sys;
 mod theme;
 mod tray;
+mod widget;
 mod widgets;
 mod wmi_brightness;
 
@@ -30,6 +33,22 @@ fn main() -> eframe::Result {
         sys::attach_parent_console();
         probe();
         return Ok(());
+    }
+
+    let widget_job: Option<fn() -> Result<(), String>> = match args.first().map(String::as_str) {
+        Some("--widget") => {
+            let _ = widget::run(); // Windows widget panosu başlattı
+            return Ok(());
+        }
+        Some("--widget-ekle") => Some(widget::setup::install),
+        Some("--widget-kaldir") => Some(widget::setup::remove),
+        _ => None,
+    };
+    if let Some(job) = widget_job {
+        sys::attach_parent_console();
+        let result = job();
+        println!("{}", result.as_ref().err().map_or("Tamam.", String::as_str));
+        std::process::exit(result.is_err() as i32);
     }
 
     let start_hidden = args.iter().any(|a| a == "--tray");

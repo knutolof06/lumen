@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sürüm, kurulum sırasında yazılır (setup.rs). -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 com rescap">
+  <Identity Name="Lumen.Widget" Publisher="CN=Lumen" Version="0.0.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Lumen</DisplayName>
+    <PublisherDisplayName>Lumen</PublisherDisplayName>
+    <Logo>Images\icon-50.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+    <PackageDependency Name="Microsoft.WindowsAppRuntime.1.8" MinVersion="8000.0.0.0"
+      Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="tr-TR" />
+  </Resources>
+  <Applications>
+    <Application Id="Widget" Executable="Lumen.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Lumen" Description="Lumen pencere öğesi" BackgroundColor="transparent"
+        Square150x150Logo="Images\icon-150.png" Square44x44Logo="Images\icon-44.png" AppListEntry="none" />
+      <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="Lumen.exe" Arguments="--widget" DisplayName="Lumen pencere öğesi">
+              <com:Class Id="3b8f2f0e-6a0d-4c57-9d63-1f0c7c5e9a24" DisplayName="Lumen pencere öğesi" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+        <uap3:Extension Category="windows.appExtension">
+          <uap3:AppExtension Name="com.microsoft.windows.widgets" DisplayName="Lumen" Id="Lumen" PublicFolder="Public">
+            <uap3:Properties>
+              <WidgetProvider>
+                <ProviderIcons>
+                  <Icon Path="Images\icon-44.png" />
+                </ProviderIcons>
+                <Activation>
+                  <CreateInstance ClassId="3b8f2f0e-6a0d-4c57-9d63-1f0c7c5e9a24" />
+                </Activation>
+                <Definitions>
+                  <Definition Id="Lumen_Brightness" DisplayName="Ekran parlaklığı" AllowMultiple="false"
+                    Description="Bütün ekranların parlaklığını tek dokunuşla ayarlar">
+                    <Capabilities>
+                      <Capability><Size Name="small" /></Capability>
+                      <Capability><Size Name="medium" /></Capability>
+                    </Capabilities>
+                    <ThemeResources>
+                      <Icons>
+                        <Icon Path="Images\icon-44.png" />
+                      </Icons>
+                      <Screenshots>
+                        <Screenshot Path="Images\preview.png" DisplayAltText="Masadaki ekranlar ve on basamaklı ışık çubuğu" />
+                      </Screenshots>
+                    </ThemeResources>
+                  </Definition>
+                </Definitions>
+              </WidgetProvider>
+            </uap3:Properties>
+          </uap3:AppExtension>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
