@@ -155,24 +155,60 @@ impl Slot {
 /// Bir ekranı okuyup yazan arka uç (işçi iş parçacığının içinde yaratılır).
 enum Backend {
     Wmi(InternalPanel),
-    Ddc { mon: PhysicalMonitor, max: u32 },
+    Ddc(Box<Ddc>),
+}
+
+/// Bir monitörün DDC/CI bağlantısı.
+///
+/// Monitör kapanıp açılınca (uyku, güç düğmesi, ekranı DDC ile kapatan uygulamalar) Windows
+/// eski tanıtıcıyı geçersiz bırakabilir, üstelik ekran dizilişi değişmediği için bundan haber
+/// de gelmez. Bu yüzden tanıtıcı uzun süre saklanmaz: kısa bir aradan sonra yeniden açılır.
+struct Ddc {
+    hmonitor: isize,
+    phys_index: usize,
+    mon: PhysicalMonitor,
+    max: u32,
+    used: Instant,
+}
+
+impl Ddc {
+    const KEEP: Duration = Duration::from_secs(1);
+
+    fn open(info: &MonitorInfo) -> Option<Self> {
+        let mon = PhysicalMonitor::open(info.hmonitor, info.phys_index)?;
+        Some(Self { hmonitor: info.hmonitor, phys_index: info.phys_index, mon, max: 100, used: Instant::now() })
+    }
+
+    fn fresh(&mut self) -> &PhysicalMonitor {
+        if self.used.elapsed() > Self::KEEP
+            && let Some(mon) = PhysicalMonitor::open(self.hmonitor, self.phys_index)
+        {
+            self.mon = mon;
+        }
+        self.used = Instant::now();
+        &self.mon
+    }
+
+    fn raw(&self, v: u8) -> u32 {
+        (v as u32 * self.max + 50) / 100
+    }
 }
 
 impl Backend {
     fn open(info: &MonitorInfo) -> Option<Self> {
         match info.kind {
             Kind::Internal => InternalPanel::open(&info.instance_prefix).map(Self::Wmi),
-            Kind::External => PhysicalMonitor::open(info.hmonitor, info.phys_index).map(|mon| Self::Ddc { mon, max: 100 }),
+            Kind::External => Ddc::open(info).map(|d| Self::Ddc(Box::new(d))),
         }
     }
 
     fn read(&mut self) -> Option<f32> {
         match self {
             Self::Wmi(p) => p.read().map(f32::from),
-            Self::Ddc { mon, max } => {
-                let (cur, m) = mon.read()?;
-                *max = m;
-                Some(cur as f32 * 100.0 / m as f32)
+            Self::Ddc(d) => {
+                let (cur, max) = d.fresh().read()?;
+                d.max = max;
+                Some(cur as f32 * 100.0 / max as f32)
             }
         }
     }
@@ -180,18 +216,65 @@ impl Backend {
     fn write(&mut self, v: u8) -> bool {
         match self {
             Self::Wmi(p) => p.write(v),
-            Self::Ddc { mon, max } => mon.write((v as u32 * *max + 50) / 100),
+            Self::Ddc(d) => {
+                let raw = d.raw(v);
+                d.fresh().write(raw)
+            }
         }
+    }
+
+    /// Ekran gerçekten `v` değerinde mi? Yanıt vermiyorsa `None`.
+    fn holds(&mut self, v: u8) -> Option<bool> {
+        let now = self.read()?;
+        Some(match self {
+            Self::Wmi(_) => (now - v as f32).abs() < 1.0,
+            Self::Ddc(d) => (now - d.raw(v) as f32 * 100.0 / d.max as f32).abs() < 0.01,
+        })
     }
 
     /// DDC/CI hattı arka arkaya komutlarda yanıt vermeyebilir; iki yazma arası asgari ara.
     fn min_write_gap(&self) -> Duration {
         match self {
             Self::Wmi(_) => Duration::ZERO,
-            Self::Ddc { .. } => Duration::from_millis(45),
+            Self::Ddc(_) => Duration::from_millis(45),
         }
     }
 }
+
+/// Yazılan ama ekrandan henüz doğrulanmamış değer. DDC/CI yazması "başarılı" dönse bile
+/// ekrana ulaşmamış olabilir; tek kanıt geri okumaktır.
+struct Unproven {
+    target: u8,
+    /// Ekran yanıt verdi ama değeri almadı.
+    refused: u32,
+    /// Ekran hiç yanıt vermedi (kapalı, uyanıyor).
+    silent: u32,
+}
+
+impl Unproven {
+    const MAX_REFUSED: u32 = 3;
+
+    fn new(target: u8) -> Self {
+        Self { target, refused: 0, silent: 0 }
+    }
+
+    /// İlk bakış sürgü durduktan hemen sonra; kapalı ekran giderek seyrek yoklanır.
+    fn delay(&self) -> Duration {
+        match self.silent {
+            0 => Duration::from_millis(600),
+            n => backoff(n),
+        }
+    }
+}
+
+/// 2, 4, 8, 16, sonra hep 30 saniye.
+fn backoff(n: u32) -> Duration {
+    Duration::from_secs((1u64 << n.min(5)).min(30))
+}
+
+/// Yeni bağlanan ekran yanıt vermezse kaç kez daha denenir (~2 dk). DDC/CI'si olmayan bir
+/// ekran sonsuza dek yoklanmasın; panel her açıldığında zaten yeniden denenir.
+const MAX_CONNECT: u32 = 7;
 
 /// Masaüstündeki ekranların son görülen hali.
 #[derive(Default)]
@@ -320,16 +403,23 @@ impl Core {
         self.probe(slot, &mut backend, true);
 
         let mut last_write: Option<Instant> = None;
-        let mut recheck = false;
+        let mut recheck = false; // yalnız Windows
+        let mut unproven: Option<Unproven> = None; // yalnız harici ekranlar
+        let mut connects = 0;
         loop {
             // Windows parlaklığını yoklamak iki durumda gerekir: WMI olayları hiç gelmiyorsa ve
             // Lumen yazdıktan sonra bir kez (yankı süresinde gelen gerçek bir değişiklik kaçmasın).
-            let needed = recheck || !self.events_working.load(Ordering::Relaxed);
-            let poll =
-                (is_windows && slot.status() == Status::Ready && needed).then_some(Duration::from_millis(1500));
+            let poll = if is_windows {
+                let needed = recheck || !self.events_working.load(Ordering::Relaxed);
+                (slot.status() == Status::Ready && needed).then_some(Duration::from_millis(1500))
+            } else if slot.status() == Status::Unsupported {
+                (connects < MAX_CONNECT).then(|| backoff(connects + 1))
+            } else {
+                unproven.as_ref().map(Unproven::delay)
+            };
             match slot.wait(poll) {
                 Job::Quit => return,
-                Job::Timeout => {
+                Job::Timeout if is_windows => {
                     recheck = false;
                     if let Some(v) = backend.as_mut().and_then(Backend::read)
                         && (v - slot.value().unwrap_or(-1.0)).abs() >= 1.0
@@ -337,6 +427,34 @@ impl Core {
                     {
                         slot.set_observed(v);
                         self.follow(v);
+                    }
+                }
+                Job::Timeout if slot.status() == Status::Unsupported => {
+                    connects += 1;
+                    drop(backend.take());
+                    backend = Backend::open(&slot.info);
+                    self.probe(slot, &mut backend, false);
+                }
+                Job::Timeout => {
+                    if let (Some(mut u), Some(b)) = (unproven.take(), backend.as_mut()) {
+                        match b.holds(u.target) {
+                            Some(true) => slot.set_observed(u.target as f32),
+                            Some(false) if u.refused == Unproven::MAX_REFUSED => {
+                                // Ekran bu değeri almıyor (kendi kipi kilitliyor olabilir):
+                                // istenen değil, gerçekte olan gösterilsin.
+                                self.probe(slot, &mut backend, false);
+                            }
+                            answer => {
+                                match answer {
+                                    Some(_) => (u.refused, u.silent) = (u.refused + 1, 0),
+                                    None => u.silent += 1,
+                                }
+                                b.write(u.target);
+                                last_write = Some(Instant::now());
+                                unproven = Some(u);
+                            }
+                        }
+                        self.repaint();
                     }
                 }
                 Job::Work { target, refresh } => {
@@ -347,9 +465,14 @@ impl Core {
                         }
                         // Bekleme sırasında daha yeni bir değer geldiyse onu yaz.
                         let t = slot.mail.lock().unwrap().target.take().unwrap_or(t);
-                        failed = !b.write(t);
+                        let ok = b.write(t);
                         last_write = Some(Instant::now());
-                        recheck = !failed;
+                        if is_windows {
+                            failed = !ok;
+                            recheck = ok;
+                        } else {
+                            unproven = Some(Unproven::new(t));
+                        }
                     }
                     if refresh || failed {
                         if slot.status() == Status::Unsupported {
@@ -432,7 +555,11 @@ impl Core {
 
     fn propagate(&self, v: f32) {
         for s in &self.desk.read().unwrap().slots {
-            s.post(v);
+            if s.status() == Status::Unsupported {
+                s.request_refresh(); // artık yanıt veriyorsa ortak değeri kendisi alır
+            } else {
+                s.post(v);
+            }
         }
     }
 
@@ -503,6 +630,43 @@ impl Core {
     pub fn save_if_dirty(&self) {
         if self.dirty.swap(false, Ordering::Relaxed) {
             Config { level: self.level() }.save();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kapali_ekran_giderek_seyrek_yoklanir() {
+        let mut u = Unproven::new(50);
+        assert_eq!(u.delay(), Duration::from_millis(600));
+        let waits: Vec<u64> = (1..=7)
+            .map(|n| {
+                u.silent = n;
+                u.delay().as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    /// Gerçek ekranlara yazar, geri okur, eski değere döner. Elle:
+    /// `cargo test --release gercek_ekranlar -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bağlı ekranların parlaklığını değiştirir"]
+    fn gercek_ekranlar() {
+        let core = Core::start(|| {});
+        thread::sleep(Duration::from_secs(4));
+        let first = core.level();
+        for v in [first, 35.0, 60.0, first] {
+            core.set_level(v);
+            thread::sleep(Duration::from_millis(2500));
+            for info in monitors::enumerate().iter().filter(|i| i.kind == Kind::External) {
+                let real = Backend::open(info).and_then(|mut b| b.read());
+                println!("%{v}  {}  ekranda: {real:?}", info.name);
+                assert_eq!(real.map(f32::round), Some(v), "{}", info.name);
+            }
         }
     }
 }
